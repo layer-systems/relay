@@ -359,11 +359,15 @@ func TestGiftWrapLiveSubscriptions(t *testing.T) {
 		}
 	}
 
-	// The wrap is broadcast before the note and each connection's writes are
-	// ordered, so once the note arrives we know whether the wrap leaked.
+	// go-nostr dispatches events in separate goroutines, so Alice may
+	// receive the note before the wrap even when the wire order is fixed.
 	for name, sub := range subs {
+		want := []string{note.ID}
+		if strings.HasPrefix(name, "alice") {
+			want = append(want, wrap.ID)
+		}
 		var got []string
-		for !slices.Contains(got, note.ID) {
+		for len(got) < len(want) {
 			select {
 			case evt := <-sub.Events:
 				got = append(got, evt.ID)
@@ -371,11 +375,7 @@ func TestGiftWrapLiveSubscriptions(t *testing.T) {
 				t.Fatalf("%s: timed out, got %v", name, got)
 			}
 		}
-		if strings.HasPrefix(name, "alice") {
-			assertIDs(t, name, got, wrap.ID, note.ID)
-		} else {
-			assertIDs(t, name, got, note.ID)
-		}
+		assertIDs(t, name, got, want...)
 	}
 }
 
