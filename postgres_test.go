@@ -4,19 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/fiatjaf/eventstore/postgresql"
-	"github.com/fiatjaf/khatru"
-	"github.com/nbd-wtf/go-nostr"
+	"fiatjaf.com/nostr"
+	"github.com/jmoiron/sqlx"
 )
 
-func testPostgres(t *testing.T) *postgresql.PostgresBackend {
+func testPostgres(t *testing.T) *postgresStore {
 	t.Helper()
 	raw := os.Getenv("TEST_DATABASE_URL")
 	if raw == "" {
@@ -43,44 +41,46 @@ func testPostgres(t *testing.T) *postgresql.PostgresBackend {
 	q := u.Query()
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
-	db := &postgresql.PostgresBackend{DatabaseURL: u.String(), QueryLimit: 1}
-	if err := db.Init(); err != nil {
+	pool, err := sqlx.Open("postgres", u.String())
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(db.Close)
+	t.Cleanup(func() { pool.Close() })
+	db := &postgresStore{pool, 1}
+	if err := db.init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := initManagementDB(pool.DB); err != nil {
+		t.Fatal(err)
+	}
 	return db
 }
 
 func TestPostgresGiftWrapVisibility(t *testing.T) {
 	db := testPostgres(t)
-	relay := khatru.NewRelay()
-	ProtectGiftWraps(relay)
-	registerPostgresReads(relay, db)
-	server := httptest.NewServer(relay)
-	t.Cleanup(server.Close)
-	tr := testRelay{url: "ws" + strings.TrimPrefix(server.URL, "http")}
+	tr := serve(t, newRelay(db))
 	bob, alice := newKeypair(t), newKeypair(t)
 	now := nostr.Now()
 	note := signedEvent(t, alice, 1, nostr.Tags{}, now-3)
 	mine := signedEvent(t, alice, KindGiftWrap, nostr.Tags{{"p", bob.pk, "wss://example.org"}}, now-2)
 	hidden := signedEvent(t, alice, KindGiftWrap, nostr.Tags{{"p", alice.pk}, {"e", bob.pk}}, now-1)
 	for _, event := range []*nostr.Event{note, mine, hidden} {
-		if err := db.SaveEvent(context.Background(), event); err != nil {
+		if err := db.save(t.Context(), *event); err != nil {
 			t.Fatal(err)
 		}
 	}
 	conn := tr.connectAs(t, bob)
 	for _, f := range []nostr.Filter{
-		{Kinds: []int{KindGiftWrap}, Limit: 1},
-		{Kinds: []int{1, KindGiftWrap}},
+		{Kinds: []nostr.Kind{KindGiftWrap}, Limit: 1},
+		{Kinds: []nostr.Kind{1, KindGiftWrap}},
 		{Tags: nostr.TagMap{"p": {bob.pk}}},
 	} {
 		ids, _ := collect(t, conn, f)
-		assertIDs(t, "visible before limit", ids, mine.ID)
+		assertIDs(t, "visible before limit", ids, mine.ID.Hex())
 	}
 	ids, _ := collect(t, tr.connect(t), nostr.Filter{Limit: 1})
-	assertIDs(t, "anonymous", ids, note.ID)
-	if n := count(t, conn, nostr.Filter{Kinds: []int{KindGiftWrap}}); n != 1 {
+	assertIDs(t, "anonymous", ids, note.ID.Hex())
+	if n := count(t, conn, nostr.Filter{Kinds: []nostr.Kind{KindGiftWrap}}); n != 1 {
 		t.Errorf("wrap count %d, want 1", n)
 	}
 	if n := count(t, conn, nostr.Filter{}); n != 2 {
@@ -94,10 +94,10 @@ func TestModeration(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	event := &nostr.Event{PubKey: "test"}
+	event := nostr.Event{PubKey: nostr.Generate().Public()}
 	check := rejectBanned(db)
 	for _, ban := range []bool{true, false, true} {
-		if err := setModeration(ctx, db, event.PubKey, "reason", ban); err != nil {
+		if err := setModeration(ctx, db, event.PubKey.Hex(), "reason", ban); err != nil {
 			t.Fatal(err)
 		}
 		if rejected, _ := check(ctx, event); rejected != ban {
@@ -116,7 +116,7 @@ func TestBanCheckUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	if reject, msg := rejectBanned(db)(context.Background(), &nostr.Event{}); !reject || !strings.HasPrefix(msg, "error:") {
+	if reject, msg := rejectBanned(db)(context.Background(), nostr.Event{}); !reject || !strings.HasPrefix(msg, "error:") {
 		t.Fatalf("reject=%v message=%q", reject, msg)
 	}
 }
