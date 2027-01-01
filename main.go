@@ -10,12 +10,13 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/fiatjaf/eventstore/postgresql"
-	"github.com/fiatjaf/khatru"
-	"github.com/fiatjaf/khatru/policies"
-	_ "github.com/lib/pq"
-	"github.com/nbd-wtf/go-nostr"
-	"github.com/nbd-wtf/go-nostr/nip86"
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/khatru"
+	"fiatjaf.com/nostr/khatru/policies"
+	"fiatjaf.com/nostr/nip40"
+	"fiatjaf.com/nostr/nip45/hyperloglog"
+	"fiatjaf.com/nostr/nip86"
+	"github.com/jmoiron/sqlx"
 )
 
 func getEnv(key, fallback string) string {
@@ -53,13 +54,14 @@ func initManagementDB(db *sql.DB) error {
 	return nil
 }
 
-func main() {
+func newRelay(db *postgresStore) *khatru.Relay {
 	// create the relay instance
 	relay := khatru.NewRelay()
 
 	// set up some basic properties (will be returned on the NIP-11 endpoint)
 	relay.Info.Name = getEnv("RELAY_NAME", "layer.systems relay")
-	relay.Info.PubKey = getEnv("RELAY_PUBKEY", "480ec1a7516406090dc042ddf67780ef30f26f3a864e83b417c053a5a611c838")
+	owner := nostr.MustPubKeyFromHex(getEnv("RELAY_PUBKEY", "480ec1a7516406090dc042ddf67780ef30f26f3a864e83b417c053a5a611c838"))
+	relay.Info.PubKey = &owner
 	relay.Info.Description = getEnv("RELAY_DESCRIPTION", "this is a public relay")
 	relay.Info.Icon = getEnv("RELAY_ICON", "https://external-content.duckduckgo.com/iu/?u=https%3A%2F%2Fliquipedia.net%2Fcommons%2Fimages%2F3%2F35%2FSCProbe.jpg&f=1&nofb=1&ipt=0cbbfef25bce41da63d910e86c3c343e6c3b9d63194ca9755351bb7c2efa3359&ipo=images")
 
@@ -67,8 +69,13 @@ func main() {
 	relay.Info.Version = "0.1.1"
 	relay.Info.SupportedNIPs = []any{1, 11, 17, 40, 42, 46, 70, 86}
 
+	configureRelay(relay, db)
+	return relay
+}
+
+func main() {
 	// Open shared database connection with aggressive pool limits
-	managementDB, err := sql.Open("postgres", getEnv("DATABASE_URL", "postgresql://postgres:postgres@db:5432/khatru-relay?sslmode=disable"))
+	managementDB, err := sqlx.Open("postgres", getEnv("DATABASE_URL", "postgresql://postgres:postgres@db:5432/khatru-relay?sslmode=disable"))
 	if err != nil {
 		panic(err)
 	}
@@ -81,134 +88,124 @@ func main() {
 	managementDB.SetConnMaxIdleTime(30 * time.Second) // Maximum idle time of a connection
 
 	// Initialize management tables
-	if err := initManagementDB(managementDB); err != nil {
+	if err := initManagementDB(managementDB.DB); err != nil {
 		panic(err)
 	}
 
-	// Setup event store backend with shared DB connection
 	queryLimit, _ := strconv.Atoi(getEnv("QUERY_LIMIT", "100"))
-	db := postgresql.PostgresBackend{DatabaseURL: getEnv("DATABASE_URL", "postgresql://postgres:postgres@db:5432/khatru-relay?sslmode=disable"), QueryLimit: queryLimit}
-	if err := db.Init(); err != nil {
+	db := &postgresStore{managementDB, queryLimit}
+	if err := db.init(); err != nil {
 		panic(err)
 	}
+	relay := newRelay(db)
+	go db.cleanExpired()
+	fmt.Println("running on :3334")
+	log.Fatal(http.ListenAndServe(":3334", relay))
+}
 
-	relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
-	relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
-	relay.ReplaceEvent = append(relay.ReplaceEvent, db.ReplaceEvent)
-
-	relay.RejectEvent = append(
-		relay.RejectEvent,
-		policies.ValidateKind,
-		// policies.PreventTimestampsInThePast(600),
-		// policies.PreventTimestampsInTheFuture(60),
-		func(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
-			if event.Kind == 20001 {
-				return true, "kind 20001 events are not allowed"
-			}
-			return false, ""
-		},
-	)
-
-	policies.ApplySaneDefaults(relay)
-
-	relay.RejectEvent = append(relay.RejectEvent, rejectBanned(managementDB))
-
-	// // there are many other configurable things you can set
-	// relay.RejectEvent = append(relay.RejectEvent,
-	// 	// built-in policies
-	// 	policies.ValidateKind,
-
-	// 	// define your own policies
-	// 	policies.PreventLargeTags(100),
-	// 	func(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
-	// 		if event.PubKey == "fa984bd7dbb282f07e16e7ae87b26a2a7b9b90b7246a44771f0cf5ae58018f52" {
-	// 			return true, "we don't allow this person to write here"
-	// 		}
-	// 		return false, "" // anyone else can
-	// 	},
-	// )
-
-	// NIP-17: only authenticated recipients may read kind 1059 gift wraps
-	// (stored REQ, live subscriptions, COUNT and negentropy).
-	ProtectGiftWraps(relay)
-	registerPostgresReads(relay, &db)
-
-	// management endpoints
-	relay.ManagementAPI.RejectAPICall = append(relay.ManagementAPI.RejectAPICall,
-		func(ctx context.Context, mp nip86.MethodParams) (reject bool, msg string) {
-			user := khatru.GetAuthed(ctx)
-			ownerPubKey := getEnv("RELAY_PUBKEY", "480ec1a7516406090dc042ddf67780ef30f26f3a864e83b417c053a5a611c838")
-			if user != ownerPubKey {
-				return true, "auth-required: only relay owner can access management API"
-			}
-			return false, ""
-		})
-
-	relay.ManagementAPI.AllowPubKey = func(ctx context.Context, pubkey string, reason string) error {
-		return setModeration(ctx, managementDB, pubkey, reason, false)
+func configureRelay(relay *khatru.Relay, db *postgresStore) {
+	managementDB := db.DB.DB
+	relay.StoreEvent = db.save
+	relay.DeleteEvent = db.delete
+	relay.ReplaceEvent = db.replace
+	relay.QueryStored = db.query
+	relay.Count = db.count
+	// Khatru routes some tag filters exclusively to CountHLL. Return the
+	// exact count without optional HyperLogLog registers.
+	relay.CountHLL = func(ctx context.Context, f nostr.Filter, _ int) (uint32, *hyperloglog.HyperLogLog, error) {
+		n, err := db.count(ctx, f)
+		return n, nil, err
 	}
-	relay.ManagementAPI.BanPubKey = func(ctx context.Context, pubkey string, reason string) error {
-		return setModeration(ctx, managementDB, pubkey, reason, true)
+	ProtectGiftWraps(relay)
+	request := relay.OnRequest
+	limitRequest := policies.FilterIPRateLimiter(20, time.Minute, 100)
+	relay.OnRequest = func(ctx context.Context, f nostr.Filter) (bool, string) {
+		if reject, msg := request(ctx, f); reject {
+			return true, msg
+		}
+		return limitRequest(ctx, f)
+	}
+	relay.RejectConnection = policies.ConnectionRateLimiter(1, 5*time.Minute, 100)
+	limitEvent := policies.EventIPRateLimiter(2, 3*time.Minute, 10)
+	banned := rejectBanned(managementDB)
+	relay.OnEvent = func(ctx context.Context, e nostr.Event) (bool, string) {
+		if e.Kind == 20001 {
+			return true, "kind 20001 events are not allowed"
+		}
+		if exp := nip40.GetExpiration(e.Tags); exp != -1 && exp <= nostr.Now() {
+			return true, "invalid: expired event"
+		}
+		if reject, msg := policies.ValidateKind(ctx, e); reject {
+			return true, msg
+		}
+		if reject, msg := policies.RejectEventsWithBase64Media(ctx, e); reject {
+			return true, msg
+		}
+		if reject, msg := limitEvent(ctx, e); reject {
+			return true, msg
+		}
+		return banned(ctx, e)
+	}
+	// management endpoints
+	relay.ManagementAPI.OnAPICall = func(ctx context.Context, mp nip86.MethodParams) (bool, string) {
+		user, ok := khatru.GetAuthed(ctx)
+		if !ok || user != *relay.Info.PubKey {
+			return true, "auth-required: only relay owner can access management API"
+		}
+		return false, ""
+	}
+
+	relay.ManagementAPI.AllowPubKey = func(ctx context.Context, pubkey nostr.PubKey, reason string) error {
+		return setModeration(ctx, managementDB, pubkey.Hex(), reason, false)
+	}
+	relay.ManagementAPI.BanPubKey = func(ctx context.Context, pubkey nostr.PubKey, reason string) error {
+		return setModeration(ctx, managementDB, pubkey.Hex(), reason, true)
 	}
 
 	relay.ManagementAPI.ListAllowedPubKeys = func(ctx context.Context) ([]nip86.PubKeyReason, error) {
-		rows, err := managementDB.Query(`SELECT pubkey, reason FROM allowed_pubkeys ORDER BY created_at DESC`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-
-		var result []nip86.PubKeyReason
-		for rows.Next() {
-			var pk nip86.PubKeyReason
-			if err := rows.Scan(&pk.PubKey, &pk.Reason); err != nil {
-				return nil, err
-			}
-			result = append(result, pk)
-		}
-		return result, rows.Err()
+		return listKeys(ctx, managementDB, "allowed_pubkeys")
 	}
-
 	relay.ManagementAPI.ListBannedPubKeys = func(ctx context.Context) ([]nip86.PubKeyReason, error) {
-		rows, err := managementDB.Query(`SELECT pubkey, reason FROM banned_pubkeys ORDER BY created_at DESC`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-
-		var result []nip86.PubKeyReason
-		for rows.Next() {
-			var pk nip86.PubKeyReason
-			if err := rows.Scan(&pk.PubKey, &pk.Reason); err != nil {
-				return nil, err
-			}
-			result = append(result, pk)
-		}
-		return result, rows.Err()
+		return listKeys(ctx, managementDB, "banned_pubkeys")
 	}
-
 	mux := relay.Router()
 	// set up other http handlers
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "text/html")
 		fmt.Fprintf(w, `Please use a <b>nostr</b> client!`)
 	})
-
-	// start the server
-	fmt.Println("running on :3334")
-	if err := http.ListenAndServe(":3334", relay); err != nil {
-		log.Fatal(err)
-	}
 }
 
-func rejectBanned(db *sql.DB) func(context.Context, *nostr.Event) (bool, string) {
-	return func(ctx context.Context, event *nostr.Event) (bool, string) {
+func listKeys(ctx context.Context, db *sql.DB, table string) ([]nip86.PubKeyReason, error) {
+	rows, err := db.QueryContext(ctx, "SELECT pubkey, reason FROM "+table+" ORDER BY created_at DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []nip86.PubKeyReason{}
+	for rows.Next() {
+		var raw string
+		var pk nip86.PubKeyReason
+		if err := rows.Scan(&raw, &pk.Reason); err != nil {
+			return nil, err
+		}
+		pk.PubKey, err = nostr.PubKeyFromHex(raw)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, pk)
+	}
+	return result, rows.Err()
+}
+
+func rejectBanned(db *sql.DB) func(context.Context, nostr.Event) (bool, string) {
+	return func(ctx context.Context, event nostr.Event) (bool, string) {
 		var reason string
-		switch err := db.QueryRowContext(ctx, "SELECT reason FROM banned_pubkeys WHERE pubkey = $1", event.PubKey).Scan(&reason); err {
+		switch err := db.QueryRowContext(ctx, "SELECT reason FROM banned_pubkeys WHERE pubkey = $1", event.PubKey.Hex()).Scan(&reason); err {
 		case sql.ErrNoRows:
 			return false, ""
 		case nil:
-			return true, fmt.Sprintf("pubkey %s banned: %s", event.PubKey, reason)
+			return true, fmt.Sprintf("pubkey %s banned: %s", event.PubKey.Hex(), reason)
 		default:
 			log.Printf("checking ban status: %v", err)
 			return true, "error: unable to verify ban status, please try again later"
