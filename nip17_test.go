@@ -394,3 +394,10 @@ func TestCanReadGiftWrap(t *testing.T) {
 		t.Fatal("public event not readable")
 	}
 }
+
+func TestGiftWrapLimit(t *testing.T) {
+	tr := newTestRelay(t)
+	f := newFixture(t, tr)
+	ids, _ := collect(t, tr.connectAs(t, f.bob), nostr.Filter{Kinds: []int{KindGiftWrap}, Limit: 1})
+	assertIDs(t, "latest visible wrap", ids, f.bobWrap.ID)
+}

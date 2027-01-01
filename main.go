@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -92,8 +93,6 @@ func main() {
 	}
 
 	relay.StoreEvent = append(relay.StoreEvent, db.SaveEvent)
-	relay.QueryEvents = append(relay.QueryEvents, db.QueryEvents)
-	relay.CountEvents = append(relay.CountEvents, db.CountEvents)
 	relay.DeleteEvent = append(relay.DeleteEvent, db.DeleteEvent)
 	relay.ReplaceEvent = append(relay.ReplaceEvent, db.ReplaceEvent)
 
@@ -112,21 +111,7 @@ func main() {
 
 	policies.ApplySaneDefaults(relay)
 
-	relay.RejectEvent = append(relay.RejectEvent,
-		func(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
-			var reason string
-			row := managementDB.QueryRowContext(ctx, `SELECT reason FROM banned_pubkeys WHERE pubkey = $1`, event.PubKey)
-			switch err := row.Scan(&reason); err {
-			case sql.ErrNoRows:
-				return false, ""
-			case nil:
-				return true, fmt.Sprintf("pubkey %s banned: %s", event.PubKey, reason)
-			default:
-				// on unexpected DB errors, do not reject the event solely because of the failure
-				return false, ""
-			}
-		},
-	)
+	relay.RejectEvent = append(relay.RejectEvent, rejectBanned(managementDB))
 
 	// // there are many other configurable things you can set
 	// relay.RejectEvent = append(relay.RejectEvent,
@@ -145,8 +130,8 @@ func main() {
 
 	// NIP-17: only authenticated recipients may read kind 1059 gift wraps
 	// (stored REQ, live subscriptions, COUNT and negentropy).
-	// Must run after every QueryEvents/CountEvents source has been registered.
 	ProtectGiftWraps(relay)
+	registerPostgresReads(relay, &db)
 
 	// management endpoints
 	relay.ManagementAPI.RejectAPICall = append(relay.ManagementAPI.RejectAPICall,
@@ -160,21 +145,10 @@ func main() {
 		})
 
 	relay.ManagementAPI.AllowPubKey = func(ctx context.Context, pubkey string, reason string) error {
-		_, err := managementDB.Exec(`
-			INSERT INTO allowed_pubkeys (pubkey, reason, created_at) 
-			VALUES ($1, $2, $3)
-			ON CONFLICT (pubkey) DO UPDATE SET reason = $2, created_at = $3
-		`, pubkey, reason, time.Now())
-		return err
+		return setModeration(ctx, managementDB, pubkey, reason, false)
 	}
-
 	relay.ManagementAPI.BanPubKey = func(ctx context.Context, pubkey string, reason string) error {
-		_, err := managementDB.Exec(`
-			INSERT INTO banned_pubkeys (pubkey, reason, created_at) 
-			VALUES ($1, $2, $3)
-			ON CONFLICT (pubkey) DO UPDATE SET reason = $2, created_at = $3
-		`, pubkey, reason, time.Now())
-		return err
+		return setModeration(ctx, managementDB, pubkey, reason, true)
 	}
 
 	relay.ManagementAPI.ListAllowedPubKeys = func(ctx context.Context) ([]nip86.PubKeyReason, error) {
@@ -222,5 +196,46 @@ func main() {
 
 	// start the server
 	fmt.Println("running on :3334")
-	http.ListenAndServe(":3334", relay)
+	if err := http.ListenAndServe(":3334", relay); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func rejectBanned(db *sql.DB) func(context.Context, *nostr.Event) (bool, string) {
+	return func(ctx context.Context, event *nostr.Event) (bool, string) {
+		var reason string
+		switch err := db.QueryRowContext(ctx, "SELECT reason FROM banned_pubkeys WHERE pubkey = $1", event.PubKey).Scan(&reason); err {
+		case sql.ErrNoRows:
+			return false, ""
+		case nil:
+			return true, fmt.Sprintf("pubkey %s banned: %s", event.PubKey, reason)
+		default:
+			log.Printf("checking ban status: %v", err)
+			return true, "error: unable to verify ban status, please try again later"
+		}
+	}
+}
+
+func setModeration(ctx context.Context, db *sql.DB, pubkey, reason string, ban bool) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Serialize opposite decisions even when neither table has a row to lock.
+	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", pubkey); err != nil {
+		return err
+	}
+	target, other := "allowed_pubkeys", "banned_pubkeys"
+	if ban {
+		target, other = other, target
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM "+other+" WHERE pubkey = $1", pubkey); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO "+target+` (pubkey, reason) VALUES ($1, $2)
+ ON CONFLICT (pubkey) DO UPDATE SET reason = EXCLUDED.reason, created_at = NOW()`, pubkey, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

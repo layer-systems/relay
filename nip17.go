@@ -36,14 +36,14 @@ const KindGiftWrap = nostr.KindGiftWrap // 1059
 // ask for kind 1059 addressed to other people are refused. These checks are a
 // convenience; the event-level guards above are what actually protect the data.
 //
-// ProtectGiftWraps must be called after every QueryEvents / CountEvents source
-// has been registered on the relay (including any future search or sync
-// backends), otherwise sources appended later are not wrapped.
+// Register unscoped sources before ProtectGiftWraps. PostgreSQL registers
+// separately because it enforces visibility before its hard result cap and
+// computes the visible count in one statement.
 
 // ProtectGiftWraps installs the NIP-17 gift wrap access policy on relay.
 func ProtectGiftWraps(relay *khatru.Relay) {
 	for i, query := range relay.QueryEvents {
-		relay.QueryEvents[i] = guardGiftWrapQuery(query)
+		relay.QueryEvents[i] = guardGiftWrapQuery(query, false)
 	}
 	for i, count := range relay.CountEvents {
 		relay.CountEvents[i] = guardGiftWrapCount(count)
@@ -125,31 +125,42 @@ func PreventUnauthorizedGiftWrapBroadcast(ws *khatru.WebSocket, event *nostr.Eve
 type queryFunc = func(ctx context.Context, filter nostr.Filter) (chan *nostr.Event, error)
 type countFunc = func(ctx context.Context, filter nostr.Filter) (int64, error)
 
-func guardGiftWrapQuery(inner queryFunc) queryFunc {
+func guardGiftWrapQuery(inner queryFunc, scoped bool) queryFunc {
 	return func(ctx context.Context, filter nostr.Filter) (chan *nostr.Event, error) {
+		if khatru.IsInternalCall(ctx) || !filterMayMatchGiftWraps(filter) {
+			return inner(ctx, filter)
+		}
+		// For sources without native visibility filtering, apply the requested
+		// limit here. Sources with a hard cap must enforce visibility themselves.
+		limit := filter.Limit
+		if !scoped && limit > 0 {
+			filter.Limit = 0
+		}
+		ctx, cancel := context.WithCancel(ctx)
 		ch, err := inner(ctx, filter)
 		if err != nil || ch == nil {
+			cancel()
 			return ch, err
-		}
-		// Internal lookups (deletion, expiration) must see every event.
-		if khatru.IsInternalCall(ctx) || !filterMayMatchGiftWraps(filter) {
-			return ch, nil
 		}
 
 		authed := khatru.GetAuthed(ctx)
 		out := make(chan *nostr.Event)
 		go func() {
 			defer close(out)
+			defer cancel()
 			for event := range ch {
 				if !CanReadGiftWrap(authed, event) {
 					continue
 				}
 				select {
 				case out <- event:
-				case <-ctx.Done():
-					// keep draining so the inner producer can finish
-					for range ch {
+					if limit > 0 {
+						limit--
+						if limit == 0 {
+							return
+						}
 					}
+				case <-ctx.Done():
 					return
 				}
 			}
